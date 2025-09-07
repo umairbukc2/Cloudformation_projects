@@ -1,0 +1,133 @@
+﻿AWSTemplateFormatVersion: '2010-09-09'
+Description: Serverless ToDo API with API Gateway, Lambda, and DynamoDB
+
+Resources:
+  ToDoTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ToDoTable
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      BillingMode: PAY_PER_REQUEST
+
+  ToDoLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ToDoLambdaPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:Scan
+                Resource: !GetAtt ToDoTable.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: "*"
+
+  ToDoLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ToDoFunction
+      Runtime: python3.9
+      Handler: index.lambda_handler
+      Role: !GetAtt ToDoLambdaRole.Arn
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import uuid
+
+          dynamodb = boto3.resource('dynamodb')
+          table = dynamodb.Table('ToDoTable')
+
+          def lambda_handler(event, context):
+              http_method = event['httpMethod']
+
+              if http_method == "POST":
+                  body = json.loads(event['body'])
+                  todo_id = str(uuid.uuid4())
+                  item = {
+                      'id': todo_id,
+                      'task': body['task'],
+                      'status': 'pending'
+                  }
+                  table.put_item(Item=item)
+                  return {
+                      'statusCode': 200,
+                      'body': json.dumps({'message': 'Task added', 'item': item})
+                  }
+
+              elif http_method == "GET":
+                  response = table.scan()
+                  return {
+                      'statusCode': 200,
+                      'body': json.dumps(response['Items'])
+                  }
+
+              else:
+                  return {
+                      'statusCode': 400,
+                      'body': json.dumps({'message': 'Unsupported method'})
+                  }
+
+  ToDoApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: ToDoApi
+
+  ToDoResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      ParentId: !GetAtt ToDoApi.RootResourceId
+      PathPart: todos
+      RestApiId: !Ref ToDoApi
+
+  ToDoMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ToDoApi
+      ResourceId: !Ref ToDoResource
+      HttpMethod: ANY
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: 
+          Fn::Sub: arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ToDoLambda.Arn}/invocations
+
+  LambdaApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ToDoLambda
+      Principal: apigateway.amazonaws.com
+
+  ToDoDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: ToDoMethod
+    Properties:
+      RestApiId: !Ref ToDoApi
+      StageName: prod
+
+Outputs:
+  ApiUrl:
+    Description: "Invoke this URL for ToDo API"
+    Value: !Sub "https://${ToDoApi}.execute-api.${AWS::Region}.amazonaws.com/prod/todos"
